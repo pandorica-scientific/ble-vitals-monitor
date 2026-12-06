@@ -132,9 +132,23 @@ inline void drawLiveAlertBar(const Screen& s, uint8_t alertMask) {
   tft.drawString(text, L.w / 2, barY + 10);
 }
 
+// An alarm cleared itself while nobody was there to dismiss it. The bar takes the alert bar's
+// place until the screen is tapped; red on purpose, so it cannot be mistaken for the yellow
+// "out of the comfortable range" bar.
+inline void drawLiveClearedBar(const Screen& s, const char* text) {
+  auto& tft = s.tft;
+  const Layout& L = s.layout;
+  const int barY = L.h - 20;
+  tft.fillRect(0, barY, L.w, 20, PANEL_RED);
+  tft.setFont(&fonts::FreeSansBold9pt7b);
+  tft.setTextColor(PANEL_WHITE);
+  tft.setTextDatum(textdatum_t::middle_center);
+  tft.drawString(text, L.w / 2, barY + 10);
+}
+
 inline void drawLive(const Screen& s, const History& hist, const ReadingSnapshot& reading,
                      RadioState radioState, const char* clockText, const LiveRenderKey& key,
-                     const LiveRenderKey& prev, bool full) {
+                     const LiveRenderKey& prev, bool full, const char* clearedNote = nullptr) {
   auto& tft = s.tft;
   const Layout& L = s.layout;
   const Palette& P = s.palette;
@@ -203,9 +217,14 @@ inline void drawLive(const Screen& s, const History& hist, const ReadingSnapshot
   // The sparklines are also redrawn when the alert bar appears or clears, because the bar overlaps
   // their bottom rows and would leave a hole behind it otherwise.
   const int plotY = L.headerH + L.rowH;
-  if (full || key.sequence != prev.sequence || key.alertMask != prev.alertMask) {
+  if (full || key.sequence != prev.sequence || key.alertMask != prev.alertMask ||
+      key.clearedNoteEpoch != prev.clearedNoteEpoch) {
     drawLiveSparkline(s, hist, 2, plotY + 2, L.colW - 3, L.rowH - 4, true);
     drawLiveSparkline(s, hist, L.colW + 1, plotY + 2, L.colW - 3, L.rowH - 4, false);
   }
-  if (key.alertMask != ALERT_NONE) drawLiveAlertBar(s, key.alertMask);
+  if (key.clearedNoteEpoch != 0 && clearedNote != nullptr && clearedNote[0] != '\0') {
+    drawLiveClearedBar(s, clearedNote);
+  } else if (key.alertMask != ALERT_NONE) {
+    drawLiveAlertBar(s, key.alertMask);
+  }
 }

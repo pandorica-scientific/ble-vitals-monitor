@@ -1,6 +1,8 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "band_protocol.h"
 #include "radio_health.h"
@@ -20,6 +22,31 @@ inline uint8_t makeAlertMask(int heartRate, int oxygen, bool stale,
   return mask;
 }
 
+// Left on the live view by an alarm that cleared itself, until someone taps the screen. Plain data
+// so it can sit in RTC memory beside the alarm machines.
+struct ClearedNote {
+  bool active = false;
+  bool low = false;            // which alarm it was: the slow one, or the fast one
+  uint32_t onsetEpoch = 0;
+  uint32_t clearedEpoch = 0;
+};
+
+// "HIGH HR 01:02, cleared 01:09". The clock texts are "HH:MM", or empty when the time was unknown.
+inline void formatClearedNote(char* out, size_t cap, bool low, const char* onsetClock,
+                              const char* clearedClock) {
+  if (out == nullptr || cap == 0) return;
+  const char* side = low ? "LOW HR" : "HIGH HR";
+  const bool haveOnset = onsetClock != nullptr && onsetClock[0] != '\0';
+  const bool haveCleared = clearedClock != nullptr && clearedClock[0] != '\0';
+  if (haveOnset && haveCleared) {
+    snprintf(out, cap, "%s %s, cleared %s", side, onsetClock, clearedClock);
+  } else if (haveCleared) {
+    snprintf(out, cap, "%s alarm cleared %s", side, clearedClock);
+  } else {
+    snprintf(out, cap, "%s alarm cleared", side);
+  }
+}
+
 struct LiveRenderKey {
   bool stale = true;
   int sequence = -1;
@@ -35,10 +62,12 @@ struct LiveRenderKey {
   bool corrected = false;         // the rate came from the beat interval
   bool readingIssue = false;      // the two decodes disagree and the byte was kept
   int intervalHeartRate = 0;      // what the interval says, for the note under the number (0: unusable)
+  uint32_t clearedNoteEpoch = 0;  // non-zero while the "alarm cleared" bar is showing
 };
 
 inline LiveRenderKey makeLiveRenderKey(const ReadingSnapshot& reading, RadioState radioState,
-                                       bool stale, uint8_t alertMask, int minuteKey) {
+                                       bool stale, uint8_t alertMask, int minuteKey,
+                                       uint32_t clearedNoteEpoch = 0) {
   const bool corrected = !stale && reading.heartRateCorrected;
   // A disagreement where the byte was kept is still said out loud: either the interval had lost
   // the beat, or it is the bedding case with a garbage interval. Either way the number on screen
@@ -49,7 +78,7 @@ inline LiveRenderKey makeLiveRenderKey(const ReadingSnapshot& reading, RadioStat
           reading.oxygenSaturation,
           reading.signal, static_cast<int>(reading.skinC * 10.0f + 0.5f),
           reading.skinValid, radioState, alertMask, minuteKey, corrected, issue,
-          stale ? 0 : intervalHeartRate(reading.beatMs)};
+          stale ? 0 : intervalHeartRate(reading.beatMs), clearedNoteEpoch};
 }
 
 inline bool operator==(const LiveRenderKey& a, const LiveRenderKey& b) {
@@ -59,7 +88,8 @@ inline bool operator==(const LiveRenderKey& a, const LiveRenderKey& b) {
          a.skinTenths == b.skinTenths && a.skinValid == b.skinValid &&
          a.radioState == b.radioState && a.alertMask == b.alertMask &&
          a.minuteKey == b.minuteKey && a.corrected == b.corrected &&
-         a.readingIssue == b.readingIssue && a.intervalHeartRate == b.intervalHeartRate;
+         a.readingIssue == b.readingIssue && a.intervalHeartRate == b.intervalHeartRate &&
+         a.clearedNoteEpoch == b.clearedNoteEpoch;
 }
 
 inline bool operator!=(const LiveRenderKey& a, const LiveRenderKey& b) { return !(a == b); }

@@ -265,6 +265,17 @@ two minutes** rather than two across one, and such a reading can never trigger t
 An episode confirmed this way is titled **HIGH RATE (beat)** and logged as `CONFIRMED_HIGH_BEAT`,
 so it is always clear which decode raised it. See `docs/PROTOCOL.md`.
 
+**A broken interval is not heard at all.** Every fast alarm the interval raised in three months of
+logs was the interval misbehaving while the wristband's own number stayed steady, and it
+misbehaves in three recognisable ways: it **pins** to one value to the millisecond (280 ms, which
+is 214 bpm, for twelve minutes), it **hops** by 30 ms or more between consecutive readings, or it
+follows minutes in which the two decodes were **already contradicting** each other. While a fast
+run of the interval shows one of those shapes the fast alarm hears the displayed rate instead, the
+screen stays as it is, and `/alerts.csv` gets one `SUPPRESSED` row. A fast interval that shows none
+of them, steady but not frozen after a quiet stretch, still raises the alarm. The cost is stated
+plainly below: a real fast rhythm is also very regular, so one that the wristband happens to time
+to the same millisecond four readings running would be taken for a pinned interval.
+
 Dismissing silences both sides at once: one hold, one snooze.
 
 Because the minute is counted rather than thrown away, the timer already reads `01:00` when the
@@ -286,10 +297,18 @@ and your emergency phone numbers. Dropouts in the trace are drawn as shaded band
 line across the gap, because a line across four missing minutes reads as a steady rate for four
 minutes. Only the border flashes, so the numbers stay readable.
 
-**Clearing it.** Press and hold anywhere for **three seconds**, watching the countdown. It latches
-until you do: no reading clears it, no dropout clears it, and it survives a reboot via RTC memory
-and `/alerts.csv`. After a dismissal it stays quiet for ten minutes, then returns if the rate is
-still high, so it cannot be silenced and forgotten. Swiping up to export is refused while it is up.
+**Clearing it.** Press and hold anywhere for **three seconds**, watching the countdown. After a
+dismissal it stays quiet for ten minutes, then returns if the rate is still high, so it cannot be
+silenced and forgotten. Swiping up to export is refused while it is up.
+
+**It also clears itself once the rate has stayed back in the safe range for five minutes**: every
+reading below 180 for the fast alarm, above 100 for the slow one. One reading back outside starts
+the five minutes again, and a dropout does too, because silence is not an improvement. The screen
+returns to the live view with a red bar along the bottom, for example `HIGH HR 01:02, cleared
+01:09`, which stays until the screen is tapped, and `/alerts.csv` gets a `CLEARED` row. There is no
+quiet period after an automatic clear: if the rate goes back out, the alarm is confirmed again from
+the start. Until one of the two happens the alarm stays up, and it survives a reboot via RTC memory
+and `/alerts.csv`.
 
 **Test it.** Hold the **HEART** cell for three seconds to run a one-minute `TEST` alarm: real
 brightness, real flashing, no log entry. **Run it from where you actually sleep, with the lights as
@@ -315,7 +334,14 @@ timestamp,event,hr_bpm,spo2_pct,detail
 2026-08-10 03:19:41,RESOLVED,176,93,
 2026-08-10 03:20:58,DISMISS,171,93,dismissed
 2026-09-02 15:47:10,ONSET,221,96,CONFIRMED_HIGH_BEAT band=110 beat=271ms
+2026-09-02 15:54:31,CLEARED,128,96,auto: back in range
+2026-11-17 01:02:00,SUPPRESSED,214,98,INTERVAL_PINNED band=110 beat=280ms
 ```
+
+`CLEARED` is the alarm releasing itself; `DISMISS` is a person holding the screen. `SUPPRESSED` is
+a fast run of the beat interval that was kept from the fast alarm, with the reason
+(`INTERVAL_PINNED`, `INTERVAL_HOPPING` or `INTERVAL_UNRELIABLE`); it is written once per run, and
+only for a run with at least three readings at or above 200.
 
 `hr_bpm` here is the rate the alarm acted on, which for the fast alarm can be the beat interval's
 rate even while the screen kept the band's byte. When that rate came from the interval, the detail
@@ -337,6 +363,11 @@ Thresholds and timings are the `HR_CRIT` / `HR_SUSTAIN` / `HR_CANCEL` block in `
 >
 > **The rate can read low when it is high.** The heart rate arrives as a single byte and cannot
 > express more than 255. The collapse rule above defends against a wrap but cannot rule it out.
+>
+> **A fast rhythm can be taken for a broken sensor.** If the wristband's own number halves during a
+> real fast rhythm, only the beat interval shows it, and an interval that repeats to the
+> millisecond, hops, or follows a stretch of contradictions is not believed. Such an episode is in
+> `/alerts.csv` as `SUPPRESSED` and nowhere on the screen.
 >
 > **This is not a medical device** and does not decide whether to seek care.
 

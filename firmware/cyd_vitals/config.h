@@ -95,6 +95,8 @@ constexpr int CRIT_MIN_HIGH = 2;                   // readings beyond crit neede
 constexpr int CRIT_MIN_CORRECTED = 3;              // ... when the window holds beat-interval readings
 constexpr uint32_t CRIT_CONFIRM_MS = 60'000;
 constexpr uint32_t CRIT_CONFIRM_CORRECTED_MS = 120'000;
+// A latched alarm clears itself after this long with every reading back in the safe range.
+constexpr uint32_t ALARM_AUTO_CLEAR_MS = 300'000;
 constexpr uint32_t ALARM_SNOOZE_MS = 600'000;      // quiet after a dismissal, so the board can be carried
 constexpr uint32_t ALARM_FLASH_MS = 500;           // half-period of the perimeter flash
 // A minute, not ten seconds: the heart rate updates about every 20 s, so a shorter test never shows

@@ -134,15 +134,139 @@ inline int resolveHeartRate(int heartRate, int beatMs, bool haveReference, int r
   return impliedGap < byteGap ? implied : heartRate;
 }
 
+// ---- interval quality ---------------------------------------------------------------------------
+//
+// The fast alarm hears the interval when it is the faster decode (below). Every fast alarm that
+// rule raised in three months of logs was the interval misbehaving while the byte held steady, and
+// the misbehaviour has three recognisable shapes (docs/PROTOCOL.md):
+//
+//   PINNED      the interval repeats to the millisecond (280 ms for twelve minutes, 236 ms for
+//               four), which is a value the band is stuck on rather than a heart being timed;
+//   HOPPING     it jumps by 30 ms or more between consecutive measurements, more than once;
+//   UNRELIABLE  the two decodes were already contradicting each other in the minutes before the
+//               fast run began.
+//
+// A run is consecutive measurements whose interval is fast and contradicts the byte. While a run
+// shows one of those shapes the interval is not handed to the fast alarm. A run that shows none of
+// them - fast, steady but not frozen, after a quiet stretch - still is. The verdict is judged over
+// the newest measurements only, so a run that starts badly and then settles is heard again.
+
+constexpr int BAND_FAST_INTERVAL_BPM = 180;        // a run is made of intervals at or above this
+constexpr int IQ_RING_CAP = 24;                    // the newest measurements, fast or not
+constexpr int IQ_RUN_WINDOW = 8;                   // how many of a run's newest are judged
+constexpr int IQ_PINNED_TOLERANCE_MS = 1;
+constexpr int IQ_PINNED_MIN = 4;                   // at least this many alike, and two thirds
+constexpr int IQ_HOP_MS = 30;
+constexpr int IQ_HOP_MIN = 2;
+constexpr int IQ_UNRELIABLE_MIN = 3;               // contradictions in the five minutes before
+constexpr uint32_t IQ_BEFORE_MS = 300'000;
+constexpr uint32_t IQ_UNRELIABLE_HOLD_MS = 600'000;  // how long a bad start discredits a run
+constexpr int IQ_LOG_MIN_RUN = 3;                  // shorter runs could never have alarmed
+
+enum class IntervalVerdict : uint8_t { NONE, PLAUSIBLE, PINNED, HOPPING, UNRELIABLE };
+
+inline const char* intervalVerdictName(IntervalVerdict v) {
+  switch (v) {
+    case IntervalVerdict::PLAUSIBLE: return "INTERVAL_PLAUSIBLE";
+    case IntervalVerdict::PINNED: return "INTERVAL_PINNED";
+    case IntervalVerdict::HOPPING: return "INTERVAL_HOPPING";
+    case IntervalVerdict::UNRELIABLE: return "INTERVAL_UNRELIABLE";
+    case IntervalVerdict::NONE: break;
+  }
+  return "NONE";
+}
+
+inline bool intervalVerdictBroken(IntervalVerdict v) {
+  return v == IntervalVerdict::PINNED || v == IntervalVerdict::HOPPING ||
+         v == IntervalVerdict::UNRELIABLE;
+}
+
+struct IntervalQuality {
+  uint32_t ms[IQ_RING_CAP] = {};
+  uint16_t beatMs[IQ_RING_CAP] = {};
+  bool disagreed[IQ_RING_CAP] = {};
+  int head = 0;
+  int count = 0;
+  int runLength = 0;              // measurements in the current fast run, uncapped
+  uint32_t runStartMs = 0;
+  bool unreliableBefore = false;  // latched when the run began
+};
+
+// A fast interval the byte contradicts: the only kind of reading the fast alarm takes from the
+// interval rather than from the byte.
+inline bool intervalIsFastRun(int heartRate, int beatMs) {
+  if (heartRate <= 0 || !bandBeatPlausible(beatMs)) return false;
+  if (!bandReadingDisagrees(heartRate, beatMs)) return false;
+  const int implied = intervalHeartRate(beatMs);
+  return implied >= BAND_FAST_INTERVAL_BPM && implied > heartRate;
+}
+
+// Once per new measurement, never per rebroadcast.
+inline void intervalQualityNote(IntervalQuality& q, int heartRate, int beatMs, uint32_t nowMs) {
+  const bool fast = intervalIsFastRun(heartRate, beatMs);
+  if (fast && q.runLength == 0) {
+    int contradictions = 0;
+    for (int i = 0; i < q.count; ++i) {
+      if (q.disagreed[i] && static_cast<uint32_t>(nowMs - q.ms[i]) <= IQ_BEFORE_MS) {
+        ++contradictions;
+      }
+    }
+    q.unreliableBefore = contradictions >= IQ_UNRELIABLE_MIN;
+    q.runStartMs = nowMs;
+  }
+  q.runLength = fast ? q.runLength + 1 : 0;
+  q.ms[q.head] = nowMs;
+  q.beatMs[q.head] = static_cast<uint16_t>(beatMs < 0 ? 0 : (beatMs > 65535 ? 65535 : beatMs));
+  q.disagreed[q.head] = bandReadingDisagrees(heartRate, beatMs);
+  q.head = (q.head + 1) % IQ_RING_CAP;
+  if (q.count < IQ_RING_CAP) ++q.count;
+}
+
+inline IntervalVerdict intervalQualityVerdict(const IntervalQuality& q, uint32_t nowMs) {
+  if (q.runLength == 0) return IntervalVerdict::NONE;
+  if (q.unreliableBefore &&
+      static_cast<uint32_t>(nowMs - q.runStartMs) < IQ_UNRELIABLE_HOLD_MS) {
+    return IntervalVerdict::UNRELIABLE;
+  }
+  // The newest measurements of the run, oldest first.
+  int n = q.runLength < IQ_RUN_WINDOW ? q.runLength : IQ_RUN_WINDOW;
+  if (n > q.count) n = q.count;
+  int run[IQ_RUN_WINDOW];
+  for (int i = 0; i < n; ++i) {
+    run[i] = q.beatMs[(q.head - n + i + 2 * IQ_RING_CAP) % IQ_RING_CAP];
+  }
+  int hops = 0;
+  for (int i = 1; i < n; ++i) {
+    const int step = run[i] > run[i - 1] ? run[i] - run[i - 1] : run[i - 1] - run[i];
+    if (step >= IQ_HOP_MS) ++hops;
+  }
+  if (hops >= IQ_HOP_MIN) return IntervalVerdict::HOPPING;
+  int alike = 0;
+  for (int i = 0; i < n; ++i) {
+    int c = 0;
+    for (int j = 0; j < n; ++j) {
+      const int d = run[i] > run[j] ? run[i] - run[j] : run[j] - run[i];
+      if (d <= IQ_PINNED_TOLERANCE_MS) ++c;
+    }
+    if (c > alike) alike = c;
+  }
+  if (alike >= IQ_PINNED_MIN && alike * 3 >= n * 2) return IntervalVerdict::PINNED;
+  return IntervalVerdict::PLAUSIBLE;
+}
+
 // What the fast alarm hears. Continuity has one blind spot: a tachycardia that begins abruptly (as
 // supraventricular tachycardia does) while the byte halves at the same moment - the halved byte is
 // then the candidate nearer the recent past. So the fast alarm is handed the faster decode whenever
-// the band contradicts itself, flagged as corrected so the longer confirmation window applies. The
-// slow alarm hears the displayed rate only: a doubled interval must never pose as bradycardia.
-inline int highAlarmHeartRate(int heartRate, int beatMs, int effectiveHeartRate) {
+// the band contradicts itself, flagged as corrected so the longer confirmation window applies -
+// unless the interval is showing one of the broken shapes above, in which case it hears what the
+// screen shows. The slow alarm hears the displayed rate only: a doubled interval must never pose
+// as bradycardia.
+inline int highAlarmHeartRate(int heartRate, int beatMs, int effectiveHeartRate,
+                              IntervalVerdict verdict = IntervalVerdict::NONE) {
   if (heartRate <= 0) return effectiveHeartRate;
   if (!bandBeatPlausible(beatMs)) return effectiveHeartRate;
   if (!bandReadingDisagrees(heartRate, beatMs)) return effectiveHeartRate;
+  if (intervalVerdictBroken(verdict)) return effectiveHeartRate;
   const int implied = intervalHeartRate(beatMs);
   return implied > effectiveHeartRate ? implied : effectiveHeartRate;
 }
@@ -158,6 +282,9 @@ struct ReadingSnapshot {
   int effectiveHeartRate = 0;        // shown, plotted, logged, and heard by the slow alarm
   bool heartRateCorrected = false;   // effectiveHeartRate came from the beat interval
   int highAlarmHeartRate = 0;        // heard by the fast alarm: the faster decode when they disagree
+  // How the interval has been behaving, for the fast alarm and the log. NONE outside a fast run.
+  IntervalVerdict intervalVerdict = IntervalVerdict::NONE;
+  int intervalRunLength = 0;         // measurements in the current fast run
   int oxygenSaturation = 0;
   int signal = 0;
   int rssi = 0;
@@ -170,7 +297,8 @@ struct ReadingSnapshot {
 // on the first frame of a new sequence, and held: otherwise a context entry expiring mid-sequence
 // could flip the number on screen between two copies of the same reading.
 inline ReadingSnapshot mergeBandReading(const ReadingSnapshot& previous, const BandReading& frame,
-                                        int rssi, uint32_t nowMs, RateContext& context) {
+                                        int rssi, uint32_t nowMs, RateContext& context,
+                                        IntervalQuality* quality = nullptr) {
   ReadingSnapshot next = previous;
   const bool newMeasurement = previous.lastPacketMs == 0 || frame.sequence != previous.sequence;
   next.sequence = frame.sequence;
@@ -182,8 +310,15 @@ inline ReadingSnapshot mergeBandReading(const ReadingSnapshot& previous, const B
     next.effectiveHeartRate =
         resolveHeartRate(frame.heartRate, frame.beatMs, haveReference, reference);
     next.heartRateCorrected = next.effectiveHeartRate != frame.heartRate;
-    next.highAlarmHeartRate =
-        highAlarmHeartRate(frame.heartRate, frame.beatMs, next.effectiveHeartRate);
+    next.intervalVerdict = IntervalVerdict::NONE;
+    next.intervalRunLength = 0;
+    if (quality != nullptr) {
+      intervalQualityNote(*quality, frame.heartRate, frame.beatMs, nowMs);
+      next.intervalVerdict = intervalQualityVerdict(*quality, nowMs);
+      next.intervalRunLength = quality->runLength;
+    }
+    next.highAlarmHeartRate = highAlarmHeartRate(frame.heartRate, frame.beatMs,
+                                                 next.effectiveHeartRate, next.intervalVerdict);
     if (frame.heartRate > 0 && !bandReadingDisagrees(frame.heartRate, frame.beatMs)) {
       rateContextNote(context, frame.heartRate, nowMs);
     }

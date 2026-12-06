@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The fast heart-rate alarm no longer hears the beat interval while it is pinned to one value,
+  hopping, or following minutes of contradictions between the two decodes. Such a run leaves a
+  `SUPPRESSED` row in `/alerts.csv` and the screen stays as it is. All five interval-raised alarms
+  on record had one of those shapes.
+- A latched alarm now clears itself after five minutes of readings back in the safe range, leaves a
+  `CLEARED` row in `/alerts.csv` and a red note on the live view until the screen is tapped. It
+  previously stayed up until dismissed by hand.
+
 ## [0.1.0] - 2026-10-22
 
 First tagged release: the state of the project as of the firmware refactor of 23 September 2026.

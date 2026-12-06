@@ -92,7 +92,7 @@ card.
    soft-reboot. WiFi and BLE coexistence throttles reception, and a WiFi de-init does not fully
    restore it, so the second boot runs BLE only with the clock already set.
 4. Log the boot, apply brightness and theme, reload today's CSV into the charts, load contacts,
-   and re-enter any alarm episode that has an `ONSET` without a `DISMISS`.
+   and re-enter any alarm episode that has an `ONSET` without a `DISMISS` or `CLEARED`.
 5. Start the passive BLE scan.
 6. A minute later, if this is a freshly installed firmware, confirm it (`firmware_health.h`).
    Until then a crash rolls back to the previous slot.

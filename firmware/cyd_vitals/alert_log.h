@@ -57,12 +57,16 @@ inline void reconcileAlertLine(const char* line, uint32_t lineEpoch, OpenEpisode
     state.onsetEpoch = lineEpoch;
     return;
   }
-  if (len == 7 && strncmp(event, "DISMISS", 7) == 0) {
+  // CLEARED is the alarm releasing itself after the rate stayed in the safe range; it closes the
+  // episode exactly as a person's DISMISS does.
+  const bool dismissed = len == 7 && strncmp(event, "DISMISS", 7) == 0;
+  const bool cleared = len == 7 && strncmp(event, "CLEARED", 7) == 0;
+  if (dismissed || cleared) {
     state.open = false;
     state.low = false;
     state.beat = false;
     state.onsetEpoch = 0;
   }
-  // RESOLVED and BOOT_RESUME deliberately do not change openness: the alarm latches until
-  // a person dismisses it, so a rate coming back down does not close the episode.
+  // RESOLVED, SUPPRESSED and BOOT_RESUME deliberately do not change openness: one good reading
+  // does not close an episode, and a suppressed interval run never opened one.
 }

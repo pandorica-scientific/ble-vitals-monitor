@@ -7,7 +7,9 @@
 // The alarm exists for one situation: a sustained heart rate far enough outside the safe band to
 // carry a roughly ten-minute window before a hospital visit. A one-minute confirmation costs a tenth
 // of that window, and the alarm latches because an episode missed by looking away is an episode that
-// did not exist.
+// did not exist. The latch releases itself only after five minutes of readings back in the safe
+// range (AlarmConfig::autoClearMs); the sketch then leaves a note on the live view and a row on the
+// card, so the episode is still there to be found.
 //
 // Bradycardia runs the SAME machine with its thresholds read the other way up (AlarmConfig::lowSide).
 // Every comparison goes through alarmBeyond(), so there is one confirmation window, one latch and
@@ -53,6 +55,9 @@ struct AlarmConfig {
   // Applied instead of minCritical/confirmMs once any reading in the window was corrected.
   int minCriticalCorrected = 3;
   uint32_t confirmMsCorrected = 120'000;
+  // A latched alarm clears itself once every reading for this long has been short of `cancel`.
+  // Zero keeps the latch until a person dismisses it.
+  uint32_t autoClearMs = 300'000;
 };
 
 inline bool alarmBeyond(const AlarmConfig& cfg, int hr, int threshold) {
@@ -82,11 +87,18 @@ struct AlarmMachine {
 
   bool windowCorrected = false;  // any reading in this window came from the beat interval
   bool lastCorrected = false;    // whether the most recent one did, for a window restart
+
+  // While latched: an unbroken run of readings back in the safe range, for the automatic clear.
+  bool safeRun = false;
+  uint32_t safeSinceMs = 0;
 };
 
 struct AlarmEvent {
   bool alarmStarted = false;
   bool episodeResolved = false;
+  // The latch released itself: the rate stayed in the safe range for cfg.autoClearMs.
+  bool autoCleared = false;
+  uint32_t clearedOnsetEpoch = 0;   // when the cleared episode began, for the note left behind
 };
 
 inline bool alarmSnoozed(const AlarmMachine& m, const AlarmConfig& cfg, uint32_t nowMs) {
@@ -132,6 +144,8 @@ inline void alarmEnter(AlarmMachine& m, AlarmCause cause, uint32_t onsetEpoch, A
   m.onsetEpoch = onsetEpoch;
   m.resolved = false;
   m.resolvedEpoch = 0;
+  m.safeRun = false;
+  m.safeSinceMs = 0;
   out.alarmStarted = true;
 }
 
@@ -148,6 +162,8 @@ inline void alarmToIdle(AlarmMachine& m) {
   m.lastCorrected = false;
   m.resolved = false;
   m.resolvedEpoch = 0;
+  m.safeRun = false;
+  m.safeSinceMs = 0;
 }
 
 inline AlarmEvent alarmOnReading(AlarmMachine& m, const AlarmConfig& cfg, int hr,
@@ -168,6 +184,16 @@ inline AlarmEvent alarmOnReading(AlarmMachine& m, const AlarmConfig& cfg, int hr
       m.resolved = true;
       m.resolvedEpoch = nowEpoch;
       event.episodeResolved = true;
+    }
+    // The automatic clear counts from the first of an unbroken run of readings short of `cancel`,
+    // the same line that abandons a confirmation window. One reading back beyond it starts over.
+    if (hr > 0 && !alarmBeyond(cfg, hr, cfg.cancel)) {
+      if (!m.safeRun) {
+        m.safeRun = true;
+        m.safeSinceMs = nowMs;
+      }
+    } else {
+      m.safeRun = false;
     }
     return event;
   }
@@ -207,6 +233,21 @@ inline AlarmEvent alarmOnReading(AlarmMachine& m, const AlarmConfig& cfg, int hr
 // when the rate first crossed, and passing the current time would only invite using it.
 inline AlarmEvent alarmTick(AlarmMachine& m, const AlarmConfig& cfg, uint32_t nowMs, bool stale) {
   AlarmEvent event{};
+  if (m.state == AlarmState::ALARM) {
+    // Silence is not an improvement: a dropout restarts the count, so the latch only ever
+    // releases on readings that kept arriving and stayed in the safe range the whole time.
+    if (stale) {
+      m.safeRun = false;
+      return event;
+    }
+    if (cfg.autoClearMs > 0 && m.safeRun &&
+        static_cast<uint32_t>(nowMs - m.safeSinceMs) >= cfg.autoClearMs) {
+      event.autoCleared = true;
+      event.clearedOnsetEpoch = m.onsetEpoch;
+      alarmToIdle(m);
+    }
+    return event;
+  }
   if (m.state != AlarmState::ARMED) return event;
 
   if (stale) {

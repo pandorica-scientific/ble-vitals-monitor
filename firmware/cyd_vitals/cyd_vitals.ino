@@ -128,17 +128,22 @@ RTC_DATA_ATTR esp_reset_reason_t g_originalResetReason = ESP_RST_UNKNOWN;
 // and reconciled at boot, which covers the power-cut case.
 RTC_DATA_ATTR AlarmMachine g_alarmHigh;
 RTC_DATA_ATTR AlarmMachine g_alarmLow;
+// What an alarm that cleared itself leaves on the live view until someone taps it: nobody was
+// there to dismiss it, so the screen still has to say that it happened.
+RTC_DATA_ATTR ClearedNote g_clearedNote;
 
 const AlarmConfig ALARM_HIGH_CFG{HR_CRIT,       HR_SUSTAIN,      HR_CANCEL,
                                  HR_COLLAPSE_FROM, HR_COLLAPSE_TO, CRIT_MIN_HIGH,
                                  CRIT_CONFIRM_MS,  ALARM_SNOOZE_MS, false,
-                                 CRIT_MIN_CORRECTED, CRIT_CONFIRM_CORRECTED_MS};
+                                 CRIT_MIN_CORRECTED, CRIT_CONFIRM_CORRECTED_MS,
+                                 ALARM_AUTO_CLEAR_MS};
 // The collapse thresholds are carried but unused: that rule is high-side only (critical_alarm.h).
 // lowSide = true reads every other comparison the other way up.
 const AlarmConfig ALARM_LOW_CFG{HR_CRIT_LOW,      HR_SUSTAIN_LOW,  HR_CANCEL_LOW,
                                 HR_COLLAPSE_FROM, HR_COLLAPSE_TO,  CRIT_MIN_HIGH,
                                 CRIT_CONFIRM_MS,  ALARM_SNOOZE_MS, true,
-                                CRIT_MIN_CORRECTED, CRIT_CONFIRM_CORRECTED_MS};
+                                CRIT_MIN_CORRECTED, CRIT_CONFIRM_CORRECTED_MS,
+                                ALARM_AUTO_CLEAR_MS};
 
 History g_history;   // the last hour, for the sparklines and the alarm trace
 DayBins g_dayBins;   // today, for the 24-hour chart
@@ -179,6 +184,7 @@ AlarmMachine* firingAlarm() {
 
 ReadingSnapshot g_reading;
 RateContext g_rateContext;   // the last five minutes of agreeing readings (band_protocol.h)
+IntervalQuality g_intervalQuality;   // how the beat interval has been behaving (band_protocol.h)
 portMUX_TYPE g_readingMux = portMUX_INITIALIZER_UNLOCKED;
 
 ReadingSnapshot readSnapshot() {
@@ -190,7 +196,7 @@ ReadingSnapshot readSnapshot() {
 
 void publishReading(const BandReading& frame, int rssi, uint32_t nowMs) {
   portENTER_CRITICAL(&g_readingMux);
-  g_reading = mergeBandReading(g_reading, frame, rssi, nowMs, g_rateContext);
+  g_reading = mergeBandReading(g_reading, frame, rssi, nowMs, g_rateContext, &g_intervalQuality);
   portEXIT_CRITICAL(&g_readingMux);
 }
 
@@ -356,6 +362,16 @@ void clockText(char* out, size_t cap) {
   if (cap == 0) return;
   out[0] = '\0';
   if (readLocalClock(tm)) strftime(out, cap, "%H:%M", &tm);
+}
+
+// "HH:MM" local time for a stored epoch, or an empty string for zero (the clock was not set).
+void epochClockText(uint32_t epoch, char* out, size_t cap) {
+  if (cap == 0) return;
+  out[0] = '\0';
+  if (epoch == 0) return;
+  const time_t t = static_cast<time_t>(epoch);
+  struct tm tm{};
+  if (localtime_r(&t, &tm) != nullptr) strftime(out, cap, "%H:%M", &tm);
 }
 
 int minuteOfDay() {
@@ -993,13 +1009,21 @@ void showLiveView() {
 void renderLive(const ReadingSnapshot& reading, RadioState radioState, bool stale) {
   const uint8_t alertMask = makeAlertMask(reading.effectiveHeartRate, reading.oxygenSaturation,
                                           stale, HR_LOW, HR_HIGH, SPO2_LOW);
-  const LiveRenderKey key =
-      makeLiveRenderKey(reading, radioState, stale, alertMask, minuteOfDay());
+  const LiveRenderKey key = makeLiveRenderKey(reading, radioState, stale, alertMask, minuteOfDay(),
+                                              g_clearedNote.active ? g_clearedNote.clearedEpoch : 0);
   if (g_renderKeyValid && key == g_lastRenderKey) return;
   char clock[8];
   clockText(clock, sizeof(clock));
+  char note[40] = "";
+  if (g_clearedNote.active) {
+    char onset[8];
+    char cleared[8];
+    epochClockText(g_clearedNote.onsetEpoch, onset, sizeof(onset));
+    epochClockText(g_clearedNote.clearedEpoch, cleared, sizeof(cleared));
+    formatClearedNote(note, sizeof(note), g_clearedNote.low, onset, cleared);
+  }
   drawLive(g_screen, g_history, reading, radioState, clock, key, g_lastRenderKey,
-           !g_renderKeyValid);
+           !g_renderKeyValid, note);
   g_lastRenderKey = key;
   g_renderKeyValid = true;
 }
@@ -1008,6 +1032,12 @@ void renderLive(const ReadingSnapshot& reading, RadioState radioState, bool stal
 void handleTap(int x, int y) {
   g_lastTouchMs = millis();
   if (g_view == View::LIVE) {
+    // The first tap after an alarm cleared itself acknowledges the note and does nothing else.
+    if (g_clearedNote.active) {
+      g_clearedNote = ClearedNote{};
+      g_renderKeyValid = false;
+      return;
+    }
     if (y < g_screen.layout.headerH) return;
     g_plotMetric = x < g_screen.layout.colW ? DayMetric::HEART_RATE : DayMetric::OXYGEN;
     g_view = View::PLOT;
@@ -1027,6 +1057,7 @@ bool g_alarmKeyValid = false;
 // the onset is on the card before anything else can go wrong.
 void onAlarmStarted(const ReadingSnapshot& r) {
   g_selfTest = false;   // a real alarm during a self-test must not be labelled TEST
+  g_clearedNote = ClearedNote{};   // the new alarm supersedes the note about the last one
   g_view = View::ALARM;
   setBacklight(BRIGHT_ALARM_LEVEL);
   g_renderKeyValid = false;
@@ -1192,6 +1223,47 @@ HeartHold serviceHeartHold(GestureResult& gesture) {
 // Alarms
 // =================================================================================================
 
+// A fast run of the beat interval that the fast alarm was not allowed to hear, because the interval
+// was pinned, hopping or already unreliable (band_protocol.h). The screen stays as it is; the card
+// gets one row per run, and only for a run with enough critical readings to have alarmed.
+void logSuppressedInterval(const ReadingSnapshot& reading) {
+  static int criticalInRun = 0;
+  static bool loggedThisRun = false;
+  if (reading.intervalVerdict == IntervalVerdict::NONE) {
+    criticalInRun = 0;
+    loggedThisRun = false;
+    return;
+  }
+  const int implied = intervalHeartRate(reading.beatMs);
+  if (implied >= HR_CRIT) ++criticalInRun;
+  if (loggedThisRun || !intervalVerdictBroken(reading.intervalVerdict) ||
+      criticalInRun < IQ_LOG_MIN_RUN) {
+    return;
+  }
+  loggedThisRun = true;
+  char detail[64];
+  snprintf(detail, sizeof(detail), "%s band=%d beat=%dms",
+           intervalVerdictName(reading.intervalVerdict), reading.heartRate, reading.beatMs);
+  logAlert("SUPPRESSED", implied, reading.oxygenSaturation, detail);
+  Serial.printf("[alarm] suppressed %s\n", detail);
+}
+
+// The latch released itself after five minutes of readings back in the safe range. The card gets a
+// CLEARED row, which closes the episode for the boot reconciliation, and the live view keeps a note
+// until it is tapped.
+void onAlarmCleared(const ReadingSnapshot& reading, const AlarmEvent& event, bool low) {
+  const int rate = low ? reading.effectiveHeartRate : reading.highAlarmHeartRate;
+  logAlert("CLEARED", rate, reading.oxygenSaturation, "auto: back in range");
+  Serial.printf("[alarm] cleared itself hr=%d\n", rate);
+  g_clearedNote.active = true;
+  g_clearedNote.low = low;
+  g_clearedNote.onsetEpoch = event.clearedOnsetEpoch;
+  g_clearedNote.clearedEpoch = nowEpochOrZero();
+  // The other machine may still be latched; the screen is only handed back when neither is.
+  if (firingAlarm() == nullptr && g_view == View::ALARM && !g_selfTest) leaveAlarmView();
+  g_renderKeyValid = false;
+}
+
 // Driven every pass before rendering, so the alarm can take the screen in the same pass it fires.
 void serviceAlarms(const ReadingSnapshot& reading, bool stale) {
   const uint32_t now = millis();
@@ -1215,10 +1287,13 @@ void serviceAlarms(const ReadingSnapshot& reading, bool stale) {
     if (low.episodeResolved) {
       logAlert("RESOLVED", reading.effectiveHeartRate, reading.oxygenSaturation, "");
     }
+    logSuppressedInterval(reading);
   }
   const AlarmEvent high = alarmTick(g_alarmHigh, ALARM_HIGH_CFG, now, stale);
   const AlarmEvent low = alarmTick(g_alarmLow, ALARM_LOW_CFG, now, stale);
   if (high.alarmStarted || low.alarmStarted) onAlarmStarted(reading);
+  if (high.autoCleared) onAlarmCleared(reading, high, false);
+  if (low.autoCleared) onAlarmCleared(reading, low, true);
 }
 
 // Each new measurement goes to the daily log, the 24-hour bins and the one-hour history.

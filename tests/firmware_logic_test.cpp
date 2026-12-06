@@ -1425,6 +1425,269 @@ static void testOtaPassword() {
   expect(!parseOtaPassword("12345678", out, 4), "a buffer too small for the password is refused");
 }
 
+// Feeds one measurement per 20 s through the real merge, the way the sketch does, and drives the
+// fast alarm from what the merge hands it. Returns the machine and the last snapshot.
+struct IntervalRun {
+  AlarmMachine alarm{};
+  ReadingSnapshot snap{};
+  RateContext context{};
+  IntervalQuality quality{};
+  uint32_t t = 0;
+  uint8_t sequence = 0;
+  bool everAlarmed = false;
+  bool autoCleared = false;
+};
+
+static void feed(IntervalRun& run, const AlarmConfig& cfg, int byte, int beatMs) {
+  BandReading m{};
+  m.sequence = ++run.sequence;
+  m.heartRate = static_cast<uint8_t>(byte);
+  m.beatMs = static_cast<uint16_t>(beatMs);
+  m.oxygenSaturation = 98;
+  run.snap = mergeBandReading(run.snap, m, -60, run.t, run.context, &run.quality);
+  const bool corrected = run.snap.highAlarmHeartRate != run.snap.heartRate;
+  AlarmEvent e = alarmOnReading(run.alarm, cfg, run.snap.highAlarmHeartRate, run.t,
+                                1'000'000 + run.t / 1000, corrected);
+  run.everAlarmed = run.everAlarmed || e.alarmStarted;
+  for (uint32_t tick = 1'000; tick <= 20'000; tick += 1'000) {
+    e = alarmTick(run.alarm, cfg, run.t + tick, false);
+    run.everAlarmed = run.everAlarmed || e.alarmStarted;
+    run.autoCleared = run.autoCleared || e.autoCleared;
+  }
+  run.t += 20'000;
+}
+
+static void settle(IntervalRun& run, const AlarmConfig& cfg, int byte, int count) {
+  for (int i = 0; i < count; ++i) feed(run, cfg, byte, 60000 / byte);
+}
+
+// The fast alarm stays dark while the beat interval is pinned, hopping, or was already unreliable
+// before the run began - the three shapes every fast alarm on record had - and still fires for a
+// fast interval that shows none of them. The sequences are the logged episodes.
+static void testIntervalQuality() {
+  AlarmConfig cfg{};
+
+  {
+    // 17.11: byte steady near 107, interval 295 then 280 to the millisecond for twelve minutes.
+    IntervalRun run;
+    settle(run, cfg, 110, 8);
+    feed(run, cfg, 91, 295);
+    expect(run.snap.intervalVerdict == IntervalVerdict::PLAUSIBLE, "one fast reading is not yet judged");
+    expect(run.snap.highAlarmHeartRate == 203, "and the fast alarm still hears it");
+    expect(run.alarm.state == AlarmState::ARMED, "so it arms");
+    feed(run, cfg, 104, 280);
+    feed(run, cfg, 104, 280);
+    feed(run, cfg, 104, 280);
+    expect(run.snap.intervalVerdict == IntervalVerdict::PLAUSIBLE, "three alike are not yet pinned");
+    feed(run, cfg, 110, 280);
+    expect(run.snap.intervalVerdict == IntervalVerdict::PINNED, "four alike are pinned");
+    expect(run.snap.highAlarmHeartRate == 110, "a pinned interval is no longer handed to the alarm");
+    expect(run.alarm.state == AlarmState::IDLE, "and the armed window is abandoned");
+    for (int i = 0; i < 33; ++i) feed(run, cfg, 108, i % 6 == 5 ? 281 : 280);
+    expect(!run.everAlarmed, "twelve minutes pinned at 280 ms never alarm");
+    expect(run.snap.intervalRunLength == 38, "the run length is counted past the judged window");
+  }
+
+  {
+    // 31.10: 236 ms from the first reading of the run.
+    IntervalRun run;
+    settle(run, cfg, 100, 8);
+    for (int i = 0; i < 14; ++i) feed(run, cfg, 127 + i % 5, 236);
+    expect(run.snap.intervalVerdict == IntervalVerdict::PINNED, "236 ms repeated is pinned");
+    expect(!run.everAlarmed, "and never alarms");
+  }
+
+  {
+    // 09.09: the interval hops between 240 and 294 ms.
+    IntervalRun run;
+    settle(run, cfg, 120, 8);
+    const int beats[] = {329, 329, 240, 262, 280, 240, 294, 240};
+    const int bytes[] = {117, 117, 85, 87, 90, 93, 96, 92};
+    for (int i = 0; i < 8; ++i) feed(run, cfg, bytes[i], beats[i]);
+    expect(run.snap.intervalVerdict == IntervalVerdict::HOPPING, "jumps of 30 ms or more are hopping");
+    expect(!run.everAlarmed, "a hopping interval never alarms");
+  }
+
+  {
+    // 01.11: the two decodes contradicted each other for minutes before the fast run began.
+    IntervalRun run;
+    settle(run, cfg, 98, 4);
+    const int before[] = {360, 453, 568, 640, 240, 875, 1084, 430};
+    for (int beat : before) feed(run, cfg, 96, beat);
+    const int beats[] = {252, 265, 265, 258, 248, 257, 257, 268, 259, 260};
+    for (int beat : beats) feed(run, cfg, 95, beat);
+    expect(run.snap.intervalVerdict == IntervalVerdict::UNRELIABLE,
+           "a run that follows contradictions is unreliable");
+    expect(!run.everAlarmed, "and never alarms");
+  }
+
+  {
+    // The case the fast alarm exists for: a quiet stretch, then a fast interval that wanders by a
+    // few milliseconds as a timed heart does, while the byte reads half.
+    IntervalRun run;
+    settle(run, cfg, 110, 8);
+    const int beats[] = {286, 279, 291, 283, 277, 288, 284, 275, 290, 282};
+    for (int beat : beats) feed(run, cfg, 107, beat);
+    expect(run.snap.intervalVerdict == IntervalVerdict::PLAUSIBLE, "a wandering fast interval is plausible");
+    expect(run.everAlarmed, "and still raises the fast alarm");
+    expect(run.alarm.cause == AlarmCause::CONFIRMED_HIGH_BEAT, "named as beat-derived");
+  }
+
+  {
+    // A run that starts with two hops and then settles is heard once the hops leave the window.
+    IntervalRun run;
+    settle(run, cfg, 110, 8);
+    const int beats[] = {320, 280, 314, 286, 279, 291, 283, 277, 288, 284, 275, 290, 282, 287, 278};
+    for (int beat : beats) feed(run, cfg, 107, beat);
+    expect(run.everAlarmed, "a run that settles is heard again");
+  }
+
+  {
+    // A bad start discredits the run for ten minutes, not for ever.
+    IntervalRun run;
+    settle(run, cfg, 98, 4);
+    const int before[] = {360, 240, 1084, 430};
+    for (int beat : before) feed(run, cfg, 96, beat);
+    for (int i = 0; i < 29; ++i) feed(run, cfg, 95, 276 + (i * 7) % 16);
+    expect(!run.everAlarmed, "still unreliable inside ten minutes");
+    for (int i = 0; i < 10; ++i) feed(run, cfg, 95, 276 + (i * 7) % 16);
+    expect(run.everAlarmed, "heard once the ten minutes have passed");
+  }
+
+  {
+    // Agreeing readings and slow disagreements are not a run at all.
+    IntervalQuality q{};
+    intervalQualityNote(q, 150, 400, 0);
+    expect(intervalQualityVerdict(q, 0) == IntervalVerdict::NONE, "agreement is no run");
+    intervalQualityNote(q, 160, 750, 20'000);
+    expect(intervalQualityVerdict(q, 20'000) == IntervalVerdict::NONE, "a doubled interval is no run");
+    intervalQualityNote(q, 0, 280, 40'000);
+    expect(intervalQualityVerdict(q, 40'000) == IntervalVerdict::NONE, "an idle band is no run");
+    expect(highAlarmHeartRate(107, 280, 107, IntervalVerdict::PINNED) == 107,
+           "a broken verdict keeps the displayed rate");
+    expect(highAlarmHeartRate(107, 280, 107, IntervalVerdict::PLAUSIBLE) == 214,
+           "a plausible one hands over the interval");
+  }
+}
+
+// A latched alarm releases itself after five minutes of readings back in the safe range, on both
+// sides, and only on readings: a dropout restarts the count.
+static void testAutoClear() {
+  auto latch = [](const AlarmConfig& cfg, int hr) {
+    AlarmMachine m{};
+    for (uint32_t t = 0; t <= 61'000; t += 1'000) {
+      if (t % 20'000 == 0) alarmOnReading(m, cfg, hr, t, 1'000'000 + t / 1000);
+      alarmTick(m, cfg, t, false);
+    }
+    return m;
+  };
+
+  {
+    AlarmConfig cfg{};
+    AlarmMachine m = latch(cfg, 210);
+    expect(m.state == AlarmState::ALARM, "latched for the auto-clear cases");
+    const uint32_t onset = m.onsetEpoch;
+    bool cleared = false;
+    uint32_t clearedAt = 0;
+    AlarmEvent last{};
+    for (uint32_t t = 80'000; t <= 400'000 && !cleared; t += 1'000) {
+      if (t % 20'000 == 0) alarmOnReading(m, cfg, 150, t, 1'000'000 + t / 1000);
+      last = alarmTick(m, cfg, t, false);
+      if (last.autoCleared) {
+        cleared = true;
+        clearedAt = t;
+      }
+    }
+    expect(cleared && clearedAt == 380'000, "clears five minutes after the first safe reading");
+    expect(last.clearedOnsetEpoch == onset, "and reports when the episode began");
+    expect(m.state == AlarmState::IDLE && !m.everDismissed, "idle again, with no snooze");
+  }
+
+  {
+    // One reading back beyond `cancel` starts the five minutes over.
+    AlarmConfig cfg{};
+    AlarmMachine m = latch(cfg, 210);
+    bool cleared = false;
+    for (uint32_t t = 80'000; t <= 370'000; t += 1'000) {
+      if (t % 20'000 == 0) alarmOnReading(m, cfg, t == 200'000 ? 185 : 150, t, 1'000'000 + t / 1000);
+      cleared = cleared || alarmTick(m, cfg, t, false).autoCleared;
+    }
+    expect(!cleared && m.state == AlarmState::ALARM, "a relapse restarts the count");
+  }
+
+  {
+    // Silence is not an improvement.
+    AlarmConfig cfg{};
+    AlarmMachine m = latch(cfg, 210);
+    alarmOnReading(m, cfg, 150, 80'000, 1'000'080);
+    bool cleared = false;
+    for (uint32_t t = 81'000; t <= 900'000; t += 1'000) {
+      cleared = cleared || alarmTick(m, cfg, t, true).autoCleared;
+    }
+    expect(!cleared && m.state == AlarmState::ALARM, "a dropout never clears the alarm");
+    for (uint32_t t = 901'000; t <= 1'300'000; t += 1'000) {
+      if (t % 20'000 == 0) alarmOnReading(m, cfg, 150, t, 1'000'000 + t / 1000);
+      cleared = cleared || alarmTick(m, cfg, t, false).autoCleared;
+    }
+    expect(cleared, "readings that return and stay safe do");
+  }
+
+  {
+    // The slow side, read the other way up; a zero reading is no reading and changes nothing.
+    AlarmConfig cfg = lowConfig();
+    AlarmMachine m = latch(cfg, 70);
+    expect(m.state == AlarmState::ALARM, "slow alarm latched");
+    bool cleared = false;
+    for (uint32_t t = 80'000; t <= 370'000; t += 1'000) {
+      if (t % 20'000 == 0) alarmOnReading(m, cfg, 95, t, 1'000'000 + t / 1000);
+      cleared = cleared || alarmTick(m, cfg, t, false).autoCleared;
+    }
+    expect(!cleared, "95 is short of the slow alarm's cancel line of 100");
+    for (uint32_t t = 380'000; t <= 700'000; t += 1'000) {
+      if (t % 20'000 == 0) alarmOnReading(m, cfg, t % 40'000 == 0 ? 0 : 120, t, 1'000'000 + t / 1000);
+      cleared = cleared || alarmTick(m, cfg, t, false).autoCleared;
+    }
+    expect(cleared, "five minutes above 100 clears the slow alarm");
+  }
+
+  {
+    // autoClearMs = 0 keeps the old behaviour: latched until dismissed.
+    AlarmConfig cfg{};
+    cfg.autoClearMs = 0;
+    AlarmMachine m = latch(cfg, 210);
+    bool cleared = false;
+    for (uint32_t t = 80'000; t <= 900'000; t += 1'000) {
+      if (t % 20'000 == 0) alarmOnReading(m, cfg, 150, t, 1'000'000 + t / 1000);
+      cleared = cleared || alarmTick(m, cfg, t, false).autoCleared;
+    }
+    expect(!cleared && m.state == AlarmState::ALARM, "zero disables the automatic clear");
+  }
+
+  {
+    OpenEpisode s{};
+    reconcileAlertLine("a,ONSET,214,98,CONFIRMED_HIGH_BEAT band=110 beat=280ms", 100, s);
+    reconcileAlertLine("b,SUPPRESSED,214,98,INTERVAL_PINNED band=110 beat=280ms", 150, s);
+    expect(s.open, "a suppressed row does not close an episode");
+    reconcileAlertLine("c,CLEARED,109,98,auto: back in range", 200, s);
+    expect(!s.open, "an automatic clear closes the episode");
+    OpenEpisode none{};
+    reconcileAlertLine("b,SUPPRESSED,214,98,INTERVAL_PINNED band=110 beat=280ms", 150, none);
+    expect(!none.open, "a suppressed row never opens one");
+  }
+
+  {
+    char note[40];
+    formatClearedNote(note, sizeof(note), false, "01:02", "01:09");
+    expect(std::string(note) == "HIGH HR 01:02, cleared 01:09", "the note names the side and both times");
+    formatClearedNote(note, sizeof(note), true, "", "01:09");
+    expect(std::string(note) == "LOW HR alarm cleared 01:09", "an unknown onset is left out");
+    ReadingSnapshot reading{};
+    const LiveRenderKey without = makeLiveRenderKey(reading, RadioState::RECEIVING, false, ALERT_NONE, 610);
+    const LiveRenderKey with = makeLiveRenderKey(reading, RadioState::RECEIVING, false, ALERT_NONE, 610, 1'000'000);
+    expect(without != with, "the note changes the render key");
+  }
+}
+
 int main() {
   testSolarTimes();
   testUtcOffsetRecovery();
@@ -1439,6 +1702,8 @@ int main() {
   testLowAlarm();
   testCorrectedWindow();
   testHalvedOnsetStillAlarms();
+  testIntervalQuality();
+  testAutoClear();
   testVitalsCsv();
   testReadingMerge();
   testRadioHealth();

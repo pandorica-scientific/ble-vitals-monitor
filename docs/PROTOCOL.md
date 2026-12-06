@@ -283,6 +283,36 @@ doubtful). That is the accepted price of not missing a halved onset. An episode 
 is logged and titled `CONFIRMED_HIGH_BEAT`, so it is always clear which decode raised it. The slow
 alarm never hears the interval: a doubled interval must not pose as bradycardia.
 
+**Unless the interval is visibly broken** (`intervalQualityVerdict()`). By 2026-11-17 this input
+had raised five alarms on the board (2026-09-08 05:12, 2026-09-09 13:52, 2026-10-31 08:35,
+2026-11-01 07:53, 2026-11-17 01:02). In all five the byte stayed in its ordinary range, SpO2 did
+not move, the onset took one or two measurements, and the interval showed one of three shapes:
+
+| Shape | What it looks like | Episodes |
+|---|---|---|
+| `PINNED` | at least four of the newest eight intervals of the run within 1 ms of each other, and at least two thirds of them | 2026-11-17: 280 ms for 12.5 minutes; 2026-10-31: 236 ms for 4.5 minutes, skin temperature falling to 28.1 C |
+| `HOPPING` | two or more steps of 30 ms or more between consecutive measurements among the newest eight | 2026-09-09: 240, 262, 280, 240, 294, 240 ms; 2026-09-08 |
+| `UNRELIABLE` | three or more contradictions between the decodes in the five minutes before the run began; holds for ten minutes | 2026-11-01: implied rates of 88, 83, 58, 92, 167, 132, 106, 94, 250, 69, 55, 140 before the run |
+
+A run is consecutive measurements whose interval implies 180 bpm or more and contradicts the byte
+from above. While the run shows one of the shapes, `highAlarmHeartRate()` returns the displayed
+rate, which abandons an armed window, and the sketch writes one `SUPPRESSED` row to `/alerts.csv`
+for a run with at least three intervals at or above 200 bpm. The verdict is judged over the newest
+eight measurements only, so a run that begins badly and then settles is heard again.
+
+The pinned values are not arbitrary. Over 37 days (123,723 measurements) 280 ms occurred 64 times
+against 1 to 4 for each of its neighbours 276 to 279 and 283 to 284, 240 ms occurred 21 times
+against 1 or 2 for 248 to 256, and no interval was shorter than 236 ms. Outside the alarm episodes
+280 ms appeared on 20 of the 37 days and 240 ms on 10, almost always as a single measurement
+beside an ordinary byte. 280 ms is also half of the 560 ms the band reports at a resting 107 bpm,
+which is what counting two peaks per beat would produce. These read as values the band falls back
+to, not as intervals it timed.
+
+Replayed over the same 37 days with the board's own state machine, the old rule reproduces the
+five alarms to the second and the new rule raises none, writing six `SUPPRESSED` rows instead. The
+accepted price moves with it: a real fast rhythm is metronomic, so one the band times to the same
+millisecond four measurements running would be read as `PINNED`.
+
 The daily CSV carries `beat_ms` and `hr_eff` alongside the raw `hr_bpm` for exactly this reason:
 the decision has to remain auditable after the fact. Rows written by the 2026-09-02 firmware carry
 the `hr_eff` of the interval-always-wins rule, false lows included.
